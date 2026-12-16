@@ -3,12 +3,14 @@
  * Plugin Name: Блокировка иностранного трафика
  * Plugin URI:  https://t.me/joidru
  * Description: Ограничивает иностранный трафик, не блокируя подтверждённых роботов Google и Яндекса.
- * Version:     1.4.0
+ * Version:     1.4.1
  * Author:      JOID
  * Author URI:  https://t.me/joidru
  * License:     GPL v3
  * Text Domain: spamblock
  * Update URI:  https://github.com/joidru/wp-geo-bot-blocker
+ * Requires at least: 5.8
+ * Requires PHP: 7.4
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -18,9 +20,10 @@ add_action( 'admin_menu', 'spamblock_admin_menu' );
 add_action( 'admin_init', 'spamblock_register_settings' );
 add_filter( 'pre_set_site_transient_update_plugins', 'spamblock_check_github_update' );
 add_filter( 'plugins_api', 'spamblock_github_plugin_info', 20, 3 );
+add_filter( 'upgrader_pre_download', 'spamblock_verify_update_package', 10, 4 );
 add_action( 'upgrader_process_complete', 'spamblock_clear_update_cache', 10, 2 );
 
-define( 'SPAMBLOCK_VERSION', '1.4.0' );
+define( 'SPAMBLOCK_VERSION', '1.4.1' );
 define( 'SPAMBLOCK_GITHUB_REPOSITORY', 'joidru/wp-geo-bot-blocker' );
 
 function spamblock_get_github_release() {
@@ -52,10 +55,14 @@ function spamblock_get_github_release() {
 	}
 
 	$package = '';
+	$digest  = '';
 	if ( ! empty( $data['assets'] ) && is_array( $data['assets'] ) ) {
 		foreach ( $data['assets'] as $asset ) {
 			if ( isset( $asset['name'], $asset['browser_download_url'] ) && 'spamblock.zip' === $asset['name'] ) {
 				$package = esc_url_raw( $asset['browser_download_url'] );
+				if ( ! empty( $asset['digest'] ) && preg_match( '/^sha256:([a-f0-9]{64})$/i', $asset['digest'], $matches ) ) {
+					$digest = strtolower( $matches[1] );
+				}
 				break;
 			}
 		}
@@ -64,6 +71,7 @@ function spamblock_get_github_release() {
 	$release = array(
 		'version'     => ltrim( sanitize_text_field( $data['tag_name'] ), 'vV' ),
 		'package'     => $package,
+		'digest'      => $digest,
 		'url'         => esc_url_raw( $data['html_url'] ),
 		'name'        => ! empty( $data['name'] ) ? sanitize_text_field( $data['name'] ) : 'SpamBlock ' . $data['tag_name'],
 		'description' => ! empty( $data['body'] ) ? wp_kses_post( $data['body'] ) : '',
@@ -72,6 +80,47 @@ function spamblock_get_github_release() {
 
 	set_site_transient( 'spamblock_github_release', $release, 6 * HOUR_IN_SECONDS );
 	return $release;
+}
+
+/**
+ * Download our release asset once and verify its GitHub-provided SHA-256 digest
+ * before WordPress extracts or installs it.
+ */
+function spamblock_verify_update_package( $reply, $package, $upgrader, $hook_extra ) {
+	if ( false !== $reply || ! is_string( $package ) ) {
+		return $reply;
+	}
+
+	$expected_prefix = 'https://github.com/' . SPAMBLOCK_GITHUB_REPOSITORY . '/releases/download/';
+	if ( 0 !== strpos( $package, $expected_prefix ) ) {
+		return $reply;
+	}
+
+	$release = spamblock_get_github_release();
+	if ( ! $release || empty( $release['package'] ) || ! hash_equals( $release['package'], $package ) ) {
+		return new WP_Error( 'spamblock_update_source_mismatch', 'Адрес обновления SpamBlock не совпадает с опубликованным релизом.' );
+	}
+
+	if ( empty( $release['digest'] ) || ! preg_match( '/^[a-f0-9]{64}$/', $release['digest'] ) ) {
+		return new WP_Error( 'spamblock_update_digest_missing', 'GitHub не предоставил контрольную сумму обновления SpamBlock.' );
+	}
+
+	if ( ! function_exists( 'download_url' ) ) {
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+	}
+
+	$temp_file = download_url( $package, 300 );
+	if ( is_wp_error( $temp_file ) ) {
+		return $temp_file;
+	}
+
+	$actual_digest = hash_file( 'sha256', $temp_file );
+	if ( ! is_string( $actual_digest ) || ! hash_equals( $release['digest'], strtolower( $actual_digest ) ) ) {
+		wp_delete_file( $temp_file );
+		return new WP_Error( 'spamblock_update_digest_mismatch', 'Контрольная сумма обновления SpamBlock не совпала. Установка остановлена.' );
+	}
+
+	return $temp_file;
 }
 
 function spamblock_check_github_update( $transient ) {
@@ -196,7 +245,7 @@ function spamblock_check_request() {
 		if ( 'block' === $options['bot_mode'] ) {
 			spamblock_deny_request( 403, $options['message'] );
 		}
-		return;
+		// Monitoring must not bypass country and rate-limit checks.
 	}
 
 	$country = spamblock_get_country_code( $ip );
@@ -259,9 +308,125 @@ function spamblock_is_allowlisted( $ip, $options ) {
  */
 function spamblock_get_client_ip() {
 	$remote = isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '';
+
+	if ( spamblock_request_is_from_cloudflare( $remote ) && isset( $_SERVER['HTTP_CF_CONNECTING_IP'] ) ) {
+		$cloudflare_ip = sanitize_text_field( wp_unslash( $_SERVER['HTTP_CF_CONNECTING_IP'] ) );
+		if ( filter_var( $cloudflare_ip, FILTER_VALIDATE_IP ) ) {
+			$remote = $cloudflare_ip;
+		}
+	}
+
 	$ip     = (string) apply_filters( 'spamblock_client_ip', $remote );
 
 	return filter_var( $ip, FILTER_VALIDATE_IP ) ? $ip : '';
+}
+
+/**
+ * Fetch and cache Cloudflare's official edge ranges. Unverified proxy headers
+ * are never trusted; if the range service is unavailable, the check fails shut.
+ */
+function spamblock_get_cloudflare_ranges() {
+	$cached = get_site_transient( 'spamblock_cloudflare_ranges' );
+	if ( false !== $cached ) {
+		return $cached;
+	}
+
+	$fallback = spamblock_cloudflare_fallback_ranges();
+	$ranges = array();
+	$urls   = array( 'https://www.cloudflare.com/ips-v4', 'https://www.cloudflare.com/ips-v6' );
+
+	foreach ( $urls as $url ) {
+		$response = wp_safe_remote_get( $url, array( 'timeout' => 3, 'redirection' => 0 ) );
+		if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) {
+			set_site_transient( 'spamblock_cloudflare_ranges', $fallback, DAY_IN_SECONDS );
+			return $fallback;
+		}
+
+		$lines = preg_split( '/\R+/', trim( wp_remote_retrieve_body( $response ) ), -1, PREG_SPLIT_NO_EMPTY );
+		foreach ( $lines as $cidr ) {
+			$cidr = trim( $cidr );
+			if ( spamblock_is_valid_cidr( $cidr ) ) {
+				$ranges[] = $cidr;
+			}
+		}
+	}
+
+	if ( empty( $ranges ) ) {
+		set_site_transient( 'spamblock_cloudflare_ranges', $fallback, DAY_IN_SECONDS );
+		return $fallback;
+	}
+
+	$ranges = array_values( array_unique( $ranges ) );
+	set_site_transient( 'spamblock_cloudflare_ranges', $ranges, WEEK_IN_SECONDS );
+	return $ranges;
+}
+
+function spamblock_cloudflare_fallback_ranges() {
+	return array(
+		'173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+		'141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+		'197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+		'104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22', '2400:cb00::/32',
+		'2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32',
+		'2a06:98c0::/29', '2c0f:f248::/32',
+	);
+}
+
+function spamblock_is_valid_cidr( $cidr ) {
+	$parts = explode( '/', $cidr, 2 );
+	if ( 2 !== count( $parts ) || false === filter_var( $parts[0], FILTER_VALIDATE_IP ) || ! ctype_digit( $parts[1] ) ) {
+		return false;
+	}
+
+	$maximum = false !== filter_var( $parts[0], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ? 128 : 32;
+	return (int) $parts[1] >= 0 && (int) $parts[1] <= $maximum;
+}
+
+function spamblock_ip_in_cidr( $ip, $cidr ) {
+	if ( ! spamblock_is_valid_cidr( $cidr ) || ! filter_var( $ip, FILTER_VALIDATE_IP ) ) {
+		return false;
+	}
+
+	list( $network, $prefix ) = explode( '/', $cidr, 2 );
+	$ip_binary                = inet_pton( $ip );
+	$network_binary           = inet_pton( $network );
+	$prefix                   = (int) $prefix;
+
+	if ( false === $ip_binary || false === $network_binary || strlen( $ip_binary ) !== strlen( $network_binary ) ) {
+		return false;
+	}
+
+	$full_bytes = intdiv( $prefix, 8 );
+	$remainder  = $prefix % 8;
+
+	if ( $full_bytes && substr( $ip_binary, 0, $full_bytes ) !== substr( $network_binary, 0, $full_bytes ) ) {
+		return false;
+	}
+
+	if ( 0 === $remainder ) {
+		return true;
+	}
+
+	$mask = ( 0xff << ( 8 - $remainder ) ) & 0xff;
+	return ( ord( $ip_binary[ $full_bytes ] ) & $mask ) === ( ord( $network_binary[ $full_bytes ] ) & $mask );
+}
+
+function spamblock_request_is_from_cloudflare( $remote_ip = '' ) {
+	if ( '' === $remote_ip ) {
+		$remote_ip = isset( $_SERVER['REMOTE_ADDR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) : '';
+	}
+
+	if ( ! filter_var( $remote_ip, FILTER_VALIDATE_IP ) ) {
+		return false;
+	}
+
+	foreach ( spamblock_get_cloudflare_ranges() as $cidr ) {
+		if ( spamblock_ip_in_cidr( $remote_ip, $cidr ) ) {
+			return true;
+		}
+	}
+
+	return false;
 }
 
 function spamblock_is_public_ip( $ip ) {
@@ -347,8 +512,8 @@ function spamblock_resolve_hostname( $hostname ) {
  * Resolve country via an HTTPS endpoint and cache successful responses.
  */
 function spamblock_get_country_code( $ip ) {
-	$cloudflare = isset( $_SERVER['HTTP_CF_IPCOUNTRY'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['HTTP_CF_IPCOUNTRY'] ) ) ) : '';
-	if ( preg_match( '/^[A-Z]{2}$/', $cloudflare ) ) {
+	$cloudflare = spamblock_request_is_from_cloudflare() && isset( $_SERVER['HTTP_CF_IPCOUNTRY'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['HTTP_CF_IPCOUNTRY'] ) ) ) : '';
+	if ( preg_match( '/^[A-Z]{2}$/', $cloudflare ) && ! in_array( $cloudflare, array( 'XX', 'T1' ), true ) ) {
 		return $cloudflare;
 	}
 
@@ -518,3 +683,20 @@ function spamblock_settings_page() {
 					<div class="spamblock-field"><label for="spamblock-log-display">Показывать строк на странице</label><select id="spamblock-log-display" name="spamblock_options[log_display]"><?php foreach ( array( 10, 20, 50 ) as $amount ) : ?><option value="<?php echo esc_attr( $amount ); ?>" <?php selected( (int) $options['log_display'], $amount ); ?>><?php echo esc_html( $amount ); ?></option><?php endforeach; ?></select></div>
 					<p class="spamblock-help">IP-адрес может считаться персональными данными. Учитывайте вашу политику конфиденциальности.</p>
 				</section>
+			</div>
+			<div class="spamblock-actions"><?php submit_button( 'Сохранить настройки', 'primary', 'submit', false ); ?></div>
+		</form>
+
+		<section class="spamblock-card spamblock-full" style="margin-top:16px">
+			<h2>События защиты</h2>
+			<div class="spamblock-stats"><span class="spamblock-stat"><strong>Всего:</strong> <?php echo esc_html( isset( $stats['total'] ) ? number_format_i18n( $stats['total'] ) : '0' ); ?></span><?php if ( ! empty( $stats['reasons'] ) ) : foreach ( $stats['reasons'] as $reason => $count ) : ?><span class="spamblock-stat"><code><?php echo esc_html( $reason ); ?></code> — <?php echo esc_html( number_format_i18n( $count ) ); ?></span><?php endforeach; endif; ?></div>
+			<div class="spamblock-table-wrap"><table class="widefat striped"><thead><tr><th>Время</th><th>Причина</th><th>IP-адрес</th><th>Путь</th></tr></thead><tbody>
+			<?php if ( empty( $logs ) ) : ?><tr><td colspan="4">Событий пока нет.</td></tr><?php else : foreach ( $logs as $row ) : ?>
+				<tr><td><?php echo esc_html( wp_date( 'd.m.Y H:i:s', $row['time'] ) ); ?></td><td><code><?php echo esc_html( $row['reason'] ); ?></code></td><td><code><?php echo esc_html( $row['ip'] ); ?></code></td><td><?php echo esc_html( $row['path'] ); ?></td></tr>
+			<?php endforeach; endif; ?>
+			</tbody></table></div>
+			<?php if ( count( $all_logs ) > count( $logs ) ) : ?><p class="spamblock-help">Показано <?php echo esc_html( count( $logs ) ); ?> из <?php echo esc_html( count( $all_logs ) ); ?> событий. Количество меняется в настройках журнала.</p><?php endif; ?>
+		</section>
+	</div>
+	<?php
+}
