@@ -19,15 +19,20 @@ jobs:
 
       - name: Build plugin archive
         run: |
-          mkdir -p build/spamblock
-          cp spamblock.php build/spamblock/spamblock.php
-          cp readme.txt build/spamblock/readme.txt
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#release-}"
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fqx " * Version:     ${VERSION#v}" wp-geo-bot-blocker.php
+          mkdir -p build/wp-geo-bot-blocker
+          cp -R wp-geo-bot-blocker.php readme.txt admin includes assets build/wp-geo-bot-blocker/
           cd build
-          zip -r spamblock.zip spamblock
+          find wp-geo-bot-blocker -name '*.php' -print0 | xargs -0 -n1 php -l
+          zip -qr wp-geo-bot-blocker.zip wp-geo-bot-blocker
+          unzip -t wp-geo-bot-blocker.zip
 
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="${GITHUB_REF_NAME#release-}"
-          gh release create "$VERSION" build/spamblock.zip --target "$GITHUB_SHA" --generate-notes --title "SpamBlock $VERSION"
+          gh release create "$VERSION" build/wp-geo-bot-blocker.zip --target "$GITHUB_SHA" --generate-notes --title "WP Geo Bot Blocker $VERSION"
